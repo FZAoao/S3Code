@@ -1,0 +1,368 @@
+/**
+ * S3Code — the agent loop.
+ *
+ * One `send()` call = one user turn. Inside a turn the loop:
+ *   1. streams an assistant message from the provider,
+ *   2. executes every tool call it asked for (in order, honouring permissions),
+ *   3. feeds the results back and repeats until the model stops asking for
+ *      tools or `maxTurns` is reached.
+ *
+ * Everything observable is published on the bus; the loop itself never writes
+ * to stdout.
+ */
+
+import type {
+  ApprovalHandler,
+  Message,
+  PermissionRequest,
+  PermissionVerdict,
+  Provider,
+  ToolCall,
+  ToolContext,
+  ToolResult,
+} from "./types.js";
+import type { Config } from "./config.js";
+import { AgentBus } from "./events.js";
+import { Session } from "./session.js";
+import { buildSystemPrompt } from "./prompt.js";
+import { sessionsDir } from "./config.js";
+import type { ToolRegistry } from "../tools/index.js";
+import { isSafeCommand } from "../tools/bash.js";
+
+export interface AgentOptions {
+  config: Config;
+  session: Session;
+  provider: Provider;
+  registry: ToolRegistry;
+  bus?: AgentBus;
+  approve: ApprovalHandler;
+  /** Called when the conversation exceeds this many estimated tokens. */
+  compactThreshold?: number;
+}
+
+export interface SendResult {
+  text: string;
+  turns: number;
+  stopReason: "stop" | "max_turns" | "aborted" | "error" | "length";
+}
+
+const DEFAULT_COMPACT_THRESHOLD = 140_000;
+
+export class Agent {
+  readonly bus: AgentBus;
+  readonly session: Session;
+  readonly config: Config;
+  private readonly provider: Provider;
+  private readonly registry: ToolRegistry;
+  private readonly approve: ApprovalHandler;
+  private readonly toolState: Record<string, unknown> = {};
+  private readonly alwaysAllow = new Set<string>();
+  private readonly compactThreshold: number;
+  private abortController: AbortController | undefined;
+
+  constructor(options: AgentOptions) {
+    this.config = options.config;
+    this.session = options.session;
+    this.provider = options.provider;
+    this.registry = options.registry;
+    this.bus = options.bus ?? new AgentBus();
+    this.approve = options.approve;
+    this.compactThreshold = options.compactThreshold ?? DEFAULT_COMPACT_THRESHOLD;
+  }
+
+  get signal(): AbortSignal {
+    return this.abortController?.signal ?? new AbortController().signal;
+  }
+
+  /** Scratch state shared across tool invocations in this session. */
+  get toolStateRef(): Record<string, unknown> {
+    return this.toolState;
+  }
+
+  /** Drop old messages to free context; returns the resulting message count. */
+  compact(): number {
+    this.trimHistory();
+    return this.session.messages.length;
+  }
+
+  abort(): void {
+    this.abortController?.abort();
+    this.abortController = undefined;
+  }
+
+  get busy(): boolean {
+    return !!this.abortController;
+  }
+
+  /** Run one user turn to completion. */
+  async send(userInput: string): Promise<SendResult> {
+    if (this.abortController) throw new Error("agent is already running a turn");
+    this.abortController = new AbortController();
+    const signal = this.abortController.signal;
+
+    const userMessage: Message = { role: "user", content: userInput };
+    this.session.push(userMessage);
+
+    const system = buildSystemPrompt(this.config, { toolNames: this.registry.names() });
+    let turns = 0;
+    let lastText = "";
+    let stopReason: SendResult["stopReason"] = "stop";
+
+    try {
+      while (turns < this.config.maxTurns) {
+        if (signal.aborted) {
+          stopReason = "aborted";
+          break;
+        }
+        turns += 1;
+        this.bus.emit("turn:start", { turn: turns });
+
+        const history = this.trimHistory();
+        const assistant = await this.streamAssistant(history, system, signal);
+
+        if (assistant.text) {
+          lastText = assistant.text;
+          this.bus.emit("assistant:message", { content: assistant.text });
+        }
+        this.session.addUsage(assistant.usage);
+        if (assistant.usage) {
+          this.bus.emit("usage", { usage: assistant.usage, total: this.session.usage });
+        }
+
+        const message: Message = {
+          role: "assistant",
+          content: assistant.text || (assistant.toolCalls.length ? null : ""),
+          ...(assistant.toolCalls.length ? { toolCalls: assistant.toolCalls } : {}),
+          ...(assistant.reasoning ? { reasoning: assistant.reasoning } : {}),
+        };
+        this.session.push(message);
+
+        if (!assistant.toolCalls.length) {
+          stopReason = assistant.finishReason === "length" ? "length" : "stop";
+          this.bus.emit("turn:end", { turn: turns, stopReason });
+          break;
+        }
+
+        const results = await this.runTools(assistant.toolCalls, signal);
+        for (const result of results) {
+          this.session.push(result);
+        }
+        this.bus.emit("turn:end", { turn: turns, stopReason: "tool_calls" });
+
+        if (signal.aborted) {
+          stopReason = "aborted";
+          break;
+        }
+        if (turns >= this.config.maxTurns) {
+          stopReason = "max_turns";
+        }
+      }
+    } catch (error) {
+      if (signal.aborted) {
+        stopReason = "aborted";
+      } else {
+        stopReason = "error";
+        this.bus.emit("error", { error: error as Error });
+        // Roll back the partial assistant output so the next turn starts clean.
+        this.session.rewindToLastUser();
+      }
+    } finally {
+      this.abortController = undefined;
+    }
+
+    this.bus.emit("done", { reason: stopReason });
+    if (this.config.saveSessions && !this.session.save()) {
+      this.bus.emit("notice", {
+        message: `could not persist the session to ${sessionsDir()} (set S3CODE_SAVE_SESSIONS=0 to silence)`,
+      });
+    }
+    return { text: lastText, turns, stopReason };
+  }
+
+  private async streamAssistant(
+    history: Message[],
+    system: string,
+    signal: AbortSignal,
+  ): Promise<{
+    text: string;
+    reasoning?: string;
+    toolCalls: ToolCall[];
+    usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
+    finishReason?: string;
+  }> {
+    const stream = this.provider.stream({
+      model: this.config.model,
+      messages: history,
+      tools: this.registry.specs(),
+      system,
+      temperature: this.config.temperature,
+      maxTokens: this.config.maxTokens,
+      signal,
+    });
+
+    let text = "";
+    let reasoning = "";
+    let done: Awaited<ReturnType<typeof collectDone>> | undefined;
+
+    function collectDone(delta: {
+      content: string;
+      reasoning?: string;
+      toolCalls: ToolCall[];
+      usage?: { promptTokens: number; completionTokens: number; totalTokens: number };
+      finishReason?: string;
+    }) {
+      return delta;
+    }
+
+    for await (const delta of stream) {
+      switch (delta.type) {
+        case "text":
+          text += delta.text;
+          this.bus.emit("assistant:text", { text: delta.text });
+          break;
+        case "reasoning":
+          reasoning += delta.text;
+          this.bus.emit("assistant:reasoning", { text: delta.text });
+          break;
+        case "done":
+          done = collectDone(delta);
+          break;
+      }
+    }
+
+    return {
+      text: done?.content || text,
+      ...(done?.reasoning || reasoning ? { reasoning: done?.reasoning || reasoning } : {}),
+      toolCalls: done?.toolCalls ?? [],
+      ...(done?.usage ? { usage: done.usage } : {}),
+      ...(done?.finishReason ? { finishReason: done.finishReason } : {}),
+    };
+  }
+
+  private async runTools(calls: ToolCall[], signal: AbortSignal): Promise<Message[]> {
+    const messages: Message[] = [];
+    for (const call of calls) {
+      if (signal.aborted) {
+        messages.push({
+          role: "tool",
+          toolCallId: call.id,
+          name: call.name,
+          content: "Aborted by the user before this tool ran.",
+        });
+        continue;
+      }
+      const tool = this.registry.get(call.name);
+      const parsed = parseArguments(call.arguments);
+
+      this.bus.emit("tool:start", { call, parsed: parsed.ok ? parsed.value : undefined });
+
+      if (!tool) {
+        const output = `Unknown tool "${call.name}". Available tools: ${this.registry.names().join(", ")}.`;
+        this.bus.emit("tool:end", { call, ok: false, output, summary: "unknown tool" });
+        messages.push({ role: "tool", toolCallId: call.id, name: call.name, content: output });
+        continue;
+      }
+      if (!parsed.ok) {
+        const output = `Invalid JSON arguments: ${parsed.error}. Re-issue the call with valid JSON.`;
+        this.bus.emit("tool:end", { call, ok: false, output, summary: "bad arguments" });
+        messages.push({ role: "tool", toolCallId: call.id, name: call.name, content: output });
+        continue;
+      }
+
+      const ctx: ToolContext = {
+        cwd: this.config.cwd,
+        signal,
+        state: this.toolState,
+        can: (request) => this.decide(tool.spec.name, request),
+        notify: (message) => this.bus.emit("notice", { message }),
+      };
+
+      try {
+        const result: ToolResult = await tool.run(parsed.value, ctx);
+        this.bus.emit("tool:end", {
+          call,
+          ok: result.ok,
+          ...(result.summary ? { summary: result.summary } : {}),
+          output: result.output,
+        });
+        messages.push({
+          role: "tool",
+          toolCallId: call.id,
+          name: call.name,
+          content: result.output,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const hint = (error as { hint?: string }).hint;
+        const output = `Tool error: ${message}${hint ? `\nHint: ${hint}` : ""}`;
+        this.bus.emit("tool:end", { call, ok: false, output, summary: "error" });
+        messages.push({ role: "tool", toolCallId: call.id, name: call.name, content: output });
+      }
+    }
+    return messages;
+  }
+
+  /** Map (mode, tool, request) → verdict. */
+  private async decide(toolName: string, request: PermissionRequest): Promise<PermissionVerdict> {
+    if (this.alwaysAllow.has(toolName)) return "allow";
+    const mode = this.config.permissionMode;
+    if (mode === "yolo") return "allow";
+    if (mode === "auto") {
+      if (this.registry.isReadOnly(toolName)) return "allow";
+      if (toolName === "todo") return "allow";
+      if (toolName === "bash") {
+        const command = String((request.preview ?? "").split("\n")[0] ?? "").replace(/^\$\s*/, "");
+        if (isSafeCommand(command)) return "allow";
+      }
+    }
+    const verdict = await this.approve(request);
+    if (verdict === "always") {
+      this.alwaysAllow.add(toolName);
+      this.bus.emit("notice", { message: `always allowing ${toolName} for this session` });
+      return "allow";
+    }
+    if (verdict === "deny") {
+      this.bus.emit("tool:denied", { call: { id: "", name: toolName, arguments: "" }, reason: request.detail });
+      return "deny";
+    }
+    return "allow";
+  }
+
+  /**
+   * Keep the history under the compaction threshold by summarising the oldest
+   * exchange into a single synthetic message. Cheap and provider-agnostic.
+   */
+  private trimHistory(): Message[] {
+    if (this.session.estimateTokens() <= this.compactThreshold) return this.session.messages;
+    const messages = this.session.messages;
+    // Keep the first user message plus the most recent exchanges.
+    const keepFrom = Math.max(1, messages.length - 20);
+    const dropped = messages.slice(0, keepFrom);
+    const head = messages[0];
+    const summary: Message = {
+      role: "user",
+      content:
+        `[S3Code auto-compaction] ${dropped.length} earlier messages were dropped to save context. ` +
+        `Continuing from here; re-read files if you need their current contents.` +
+        (head?.content ? `\n\nOriginal request: ${String(head.content).slice(0, 500)}` : ""),
+    };
+    this.session.messages = [summary, ...messages.slice(keepFrom)];
+    return this.session.messages;
+  }
+}
+
+function parseArguments(
+  raw: string,
+): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
+  const text = (raw ?? "").trim();
+  if (!text) return { ok: true, value: {} };
+  try {
+    const value = JSON.parse(text);
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return { ok: false, error: "arguments must be a JSON object" };
+    }
+    return { ok: true, value: value as Record<string, unknown> };
+  } catch (error) {
+    return { ok: false, error: (error as Error).message };
+  }
+}
