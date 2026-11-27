@@ -6,3 +6,4 @@ dist/
 .s3code/
 *.log
 .demo/
+.npmrc
