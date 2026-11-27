@@ -123,7 +123,7 @@ export class Session {
     return { ...this.meta, messages: this.messages, usage: this.usage };
   }
 
-  save(dir = sessionsDir()): string | undefined {
+  save(dir: string = sessionsDir(this.cwd)): string | undefined {
     try {
       mkdirSync(dir, { recursive: true });
       const file = join(dir, `${this.id}.json`);
@@ -134,7 +134,7 @@ export class Session {
     }
   }
 
-  static load(id: string, dir = sessionsDir()): Session | undefined {
+  static load(id: string, dir: string = sessionsDir()): Session | undefined {
     try {
       const raw = readFileSync(join(dir, `${id}.json`), "utf8");
       const snap = JSON.parse(raw) as SessionSnapshot;
@@ -152,7 +152,7 @@ export class Session {
     }
   }
 
-  static list(dir = sessionsDir()): SessionMeta[] {
+  static list(dir: string = sessionsDir()): SessionMeta[] {
     try {
       return readdirSync(dir)
         .filter((f) => f.endsWith(".json"))

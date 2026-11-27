@@ -1,5 +1,13 @@
 {
   "maxTurns": 40,
   "permissionMode": "auto",
-  "extraDirs": []
+  "extraDirs": [],
+  "mcpServers": {
+    "demo": {
+      "command": "node",
+      "args": [
+        "examples/mcp-demo-server.mjs"
+      ]
+    }
+  }
 }

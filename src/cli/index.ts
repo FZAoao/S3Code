@@ -12,7 +12,7 @@ import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseArgs, HELP_TEXT } from "./args.js";
+import { parseArgs, HELP_TEXT, type Args } from "./args.js";
 import { Theme } from "./theme.js";
 import { Renderer } from "./renderer.js";
 import { createNonInteractiveApproval } from "./approval.js";
@@ -23,6 +23,8 @@ import { Agent } from "../core/agent.js";
 import { createProvider } from "../core/provider/index.js";
 import { ToolRegistry } from "../tools/index.js";
 import { createWorkspaceTools } from "../tools/workspace.js";
+import { bridgeMcpServers } from "../mcp/bridge.js";
+import type { McpClient } from "../mcp/client.js";
 
 function readVersion(): string {
   try {
@@ -52,10 +54,59 @@ function fatal(theme: Theme, message: string, hint?: string): never {
   process.exit(1);
 }
 
-function buildRegistry(config: Config): ToolRegistry {
-  return new ToolRegistry().registerAll(
+async function buildRegistry(
+  config: Config,
+  theme: Theme,
+  wantsMcp: boolean,
+): Promise<{ registry: ToolRegistry; clients: McpClient[] }> {
+  const registry = new ToolRegistry().registerAll(
     createWorkspaceTools({ bashTimeoutMs: config.bashTimeoutMs }),
   );
+  if (!wantsMcp || config.mcpDisabled || !config.mcpServers.length) {
+    return { registry, clients: [] };
+  }
+  // Relative paths in an MCP server definition resolve against the config file
+  // that declared it, which may be a parent directory of the workspace.
+  const servers = config.mcpServers.map((server) => {
+    const base = server.source ?? config.cwd;
+    return {
+      ...server,
+      command: server.command.includes("/") ? resolve(base, server.command) : server.command,
+      args: (server.args ?? []).map((arg) =>
+        arg.startsWith("/") || !arg.includes("/") ? arg : resolve(base, arg),
+      ),
+      cwd: server.cwd ? resolve(base, server.cwd) : config.cwd,
+    };
+  });
+  const bridged = await bridgeMcpServers(servers, {
+    log: (message) => process.stderr.write(theme.dim(message) + "\n"),
+    requestTimeoutMs: Math.min(config.requestTimeoutMs, 30_000),
+  });
+  registry.registerAll(bridged.tools);
+  return { registry, clients: bridged.clients };
+}
+
+/**
+ * Close MCP child processes before the process exits.
+ *
+ * The `exit` handler must be synchronous — Node will not await a promise
+ * there — so it calls `dispose()`, which kills the children immediately.
+ * Every code path that knows it is done calls `closeMcp()` to exit cleanly.
+ */
+function installMcpCleanup(clients: McpClient[]): void {
+  if (!clients.length) return;
+  const dispose = () => {
+    for (const client of clients) client.dispose();
+  };
+  process.once("exit", dispose);
+  process.once("SIGTERM", () => {
+    dispose();
+    process.exit(143);
+  });
+}
+
+async function closeMcp(clients: McpClient[]): Promise<void> {
+  await Promise.all(clients.map((client) => client.close().catch(() => undefined)));
 }
 
 async function runOneShot(
@@ -129,6 +180,11 @@ async function main(argv: string[]): Promise<number> {
     return 0;
   }
 
+  if (args.resume && args.command === "run") {
+    const saved = Session.load(args.resume, sessionsDir(resolve(args.cwd ?? process.cwd())));
+    if (saved?.cwd && existsSync(saved.cwd)) process.chdir(saved.cwd);
+  }
+
   const config = loadConfig({
     ...(args.model ? { model: args.model } : {}),
     ...(args.baseUrl ? { baseUrl: args.baseUrl } : {}),
@@ -148,16 +204,19 @@ async function main(argv: string[]): Promise<number> {
   }
 
   if (args.command === "sessions") {
-    const list = Session.list();
+    const dir = sessionsDir(config.cwd);
+    const list = Session.list(dir);
     if (!list.length) {
-      process.stdout.write(theme.gray(`no saved sessions in ${sessionsDir()}\n`));
+      process.stdout.write(theme.gray(`no saved sessions in ${dir}\n`));
       return 0;
     }
+    process.stdout.write(theme.gray(`sessions in ${dir}\n`));
     for (const meta of list.slice(0, 30)) {
       process.stdout.write(
-        `  ${theme.bold(meta.id)}  ${theme.gray(meta.model)}  ${theme.gray(meta.updatedAt)}\n    ${theme.gray(meta.cwd)}\n`,
+        `  ${theme.bold(meta.id)}  ${theme.gray(meta.model)}  ${theme.gray(meta.updatedAt)}  ${theme.gray(meta.cwd)}\n`,
       );
     }
+    process.stdout.write(theme.gray(`\nresume with: s3code --resume <id>\n`));
     return 0;
   }
 
@@ -182,10 +241,29 @@ async function main(argv: string[]): Promise<number> {
     );
   }
 
-  const registry = buildRegistry(config);
+  const { registry, clients } = await buildRegistry(
+    config,
+    theme,
+    args.command === "run" || args.command === "models",
+  );
+  installMcpCleanup(clients);
+  try {
+    return await dispatch(args, config, registry, theme, version);
+  } finally {
+    await closeMcp(clients);
+  }
+}
 
+/** Everything after the registry is built. */
+async function dispatch(
+  args: Args,
+  config: Config,
+  registry: ToolRegistry,
+  theme: Theme,
+  version: string,
+): Promise<number> {
   if (args.prompt) {
-    const session = args.resume ? Session.load(args.resume) : undefined;
+    const session = args.resume ? loadSession(args.resume, config.cwd, theme) : undefined;
     if (session) {
       // One-shot with history: reuse the restored session.
       const provider = createProvider({ config });
@@ -236,7 +314,7 @@ async function main(argv: string[]): Promise<number> {
     }
   }
 
-  const session = (args.resume ? Session.load(args.resume) : undefined) ??
+  const session = (args.resume ? loadSession(args.resume, config.cwd, theme) : undefined) ??
     new Session({ cwd: config.cwd, model: config.model });
 
   const repl = new Repl({
@@ -250,6 +328,25 @@ async function main(argv: string[]): Promise<number> {
   });
   await repl.run();
   return 0;
+}
+
+/**
+ * Load a session by id. A saved session carries the workspace it was created
+ * in; resuming it changes the working directory so relative paths still mean
+ * the same thing.
+ */
+function loadSession(id: string, fallbackCwd: string, theme: Theme): Session | undefined {
+  const session = Session.load(id, sessionsDir(fallbackCwd));
+  if (!session) {
+    process.stderr.write(theme.yellow(`warning: no saved session "${id}"\n`));
+    process.stderr.write(theme.gray(`  looked in ${sessionsDir(fallbackCwd)}; run \`s3code sessions\`\n`));
+    return undefined;
+  }
+  if (session.cwd && session.cwd !== fallbackCwd && existsSync(session.cwd)) {
+    process.stderr.write(theme.gray(`  resuming in ${session.cwd}\n`));
+    process.chdir(session.cwd);
+  }
+  return session;
 }
 
 function maskKey(key: string): string {

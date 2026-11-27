@@ -22,8 +22,10 @@
     "dev": "tsx src/cli/index.ts",
     "start": "node dist/cli/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test test/unit.test.ts",
-    "clean": "rm -rf dist"
+    "test": "tsx --test test/unit.test.ts test/mcp-compaction.test.ts",
+    "clean": "rm -rf dist",
+    "bench:compaction": "node scripts/bench-compaction.mjs",
+    "demo:mcp": "node examples/mcp-demo-server.mjs"
   },
   "keywords": [
     "agent",

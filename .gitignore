@@ -3,4 +3,5 @@ node_modules/
 dist/
 .npm-cache/
 .home/
+.s3code/
 *.log

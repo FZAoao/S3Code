@@ -17,6 +17,7 @@ import type { Config } from "../core/config.js";
 import type { PermissionMode, Provider } from "../core/types.js";
 import type { ToolRegistry } from "../tools/index.js";
 import { readTodos, formatTodos, TODO_STATE_KEY } from "../tools/todo.js";
+import { namespacedToolName } from "../mcp/bridge.js";
 
 export interface ReplOptions {
   config: Config;
@@ -196,9 +197,14 @@ export class Repl {
 
       case "compact": {
         const before = this.session.messages.length;
-        const trimmed = this.agent.compact();
+        process.stdout.write(t.gray("\n  summarising older messages…\n"));
+        const after = await this.agent.compact();
         process.stdout.write(
-          t.gray(`\n  compacted ${before} → ${trimmed} messages\n\n`),
+          t.gray(
+            after === undefined
+              ? `  nothing to compact (${before} messages)\n\n`
+              : `  compacted ${before} → ${after} messages\n\n`,
+          ),
         );
         return false;
       }
@@ -266,6 +272,20 @@ export class Repl {
         this.showReasoning = !this.showReasoning;
         process.stdout.write(t.gray(`\n  reasoning ${this.showReasoning ? "on" : "off"}\n\n`));
         return false;
+
+      case "mcp": {
+        const servers = this.config.mcpDisabled ? [] : this.config.mcpServers;
+        const bridged = this.registry.names().filter((n) => n.startsWith("mcp__"));
+        const lines: string[] = [];
+        if (!servers.length) lines.push("  no MCP servers configured (see .s3code.json → mcpServers)");
+        for (const server of servers) {
+          const own = bridged.filter((n) => n.startsWith(namespacedToolName(server.prefix ?? server.name, "")));
+          lines.push(`  ${t.bold(server.name)} ${t.gray(server.command + " " + (server.args ?? []).join(" "))}`);
+          lines.push(t.gray(`    ${own.length ? own.map((n) => n.split("__").slice(2).join("__")).join(", ") : "no tools (server failed to start?)"}`));
+        }
+        process.stdout.write("\n" + lines.join("\n") + "\n\n");
+        return false;
+      }
 
       case "save": {
         const file = this.session.save();

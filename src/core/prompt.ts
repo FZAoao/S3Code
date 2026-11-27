@@ -38,5 +38,15 @@ You are a precise, pragmatic software engineer. You read the real files before y
 }
 
 export function buildCompactionPrompt(): string {
-  return `Summarise this coding session for your future self. Keep: the user's goals, decisions made, files touched and why, commands run and their results, open problems and next steps. Drop: chit-chat, restated code that is already on disk, and failed dead ends unless they explain a constraint. Write compact Markdown, under 400 words.`;
+  return `Summarise this coding session for your future self. You will continue the work from this summary alone, so it must be complete enough to resume without the transcript.
+
+Always preserve:
+- every explicit fact, value, name, path, command, version and constraint the user stated (e.g. tokens, IDs, ports, chosen libraries, rejected options),
+- the user's goals and the current state of the work,
+- files created or modified and what changed in them,
+- commands run and their result (pass/fail), and open problems.
+
+Drop: chit-chat, restated code that is already on disk, and dead ends that no longer matter.
+
+Write compact Markdown with the headings: Goals, Facts & decisions, Files, Commands & results, Open items. Under 400 words. Never invent anything that is not in the transcript.`;
 }

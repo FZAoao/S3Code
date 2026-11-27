@@ -73,6 +73,7 @@ src/
 │   ├── events.ts             typed event bus (the frontend contract)
 │   ├── session.ts            history, usage, persistence
 │   ├── prompt.ts             system prompt
+│   ├── compaction.ts         context budget + summarisation planning
 │   ├── agent.ts              the loop: stream → tools → repeat
 │   └── provider/
 │       ├── index.ts          provider factory
@@ -171,12 +172,71 @@ too.
 | `S3CODE_BASH_TIMEOUT_MS` | `120000` | default bash timeout |
 | `S3CODE_HOME` | `~/.s3code` | config + session directory |
 | `S3CODE_SAVE_SESSIONS` | `true` | persist sessions to disk |
+| `S3CODE_MCP_DISABLED` | `false` | ignore every configured MCP server |
 
 Inspect what was resolved:
 
 ```bash
 s3code config
 ```
+
+### Where sessions live
+
+`S3CODE_HOME` (default `~/.s3code`), falling back to `<workspace>/.s3code` and
+then `$TMPDIR/s3code` when the preferred directory is read-only — which is
+common in containerised or sandboxed environments. `s3code sessions` prints the
+directory actually in use.
+
+```bash
+s3code sessions                  # list, with ids
+s3code --resume <id>             # continue a session (restores its cwd too)
+```
+
+## MCP servers
+
+S3Code is an MCP client for the stdio transport. Add servers to
+`.s3code.json` (project) or `~/.s3code/config.json` (global):
+
+```json
+{
+  "mcpServers": {
+    "demo": { "command": "node", "args": ["examples/mcp-demo-server.mjs"] },
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_TOKEN": "…" }
+    }
+  }
+}
+```
+
+A `{ "name": { … } }` map and a `[{ name, command, … }]` array are both
+accepted. Each server's tools appear as `mcp__<server>__<tool>`, always go
+through the permission gate, and a server that fails to start only logs a
+warning — it never blocks the session. `/mcp` lists what is connected.
+
+There is a dependency-free demo server in `examples/mcp-demo-server.mjs`:
+
+```bash
+node dist/cli/index.js -p "call the demo system_info tool"
+```
+
+## Context compaction
+
+When the estimated history exceeds the budget (140k tokens by default), the
+oldest part of the conversation is summarised *by the model* and spliced in as
+a single message, rather than blind truncation, which would make the agent
+re-read files it already knows. The cut always lands on a user-message
+boundary, so a tool result never gets separated from the call that produced it.
+`/compact` triggers it on demand. Compaction failures are non-fatal, and once
+the history can no longer be folded (a single unit left) the agent stops
+retrying.
+
+The cut is made on *conversational units* (a user message plus everything it
+triggered), and the oldest unit is always included — the up-front instruction
+is exactly what a tail-only summary would lose. `npm run bench:compaction`
+plants a fact at the start of a long session, compacts, and checks the model
+can still recall it.
 
 ## CLI reference
 
@@ -195,7 +255,7 @@ Useful flags: `-m/--model`, `-C/--cwd`, `--auto|--plan|--yolo`,
 `--read-only`, `--resume <id>`, `--no-color`.
 
 Slash commands inside a session: `/help /model /mode /clear /compact /cost
-/tools /todos /verbose /reasoning /save /exit`.
+/tools /todos /mcp /verbose /reasoning /save /exit`.
 
 ## Development
 
@@ -207,13 +267,18 @@ npm run build
 ```
 
 The test suite covers the pure pieces (glob→regex, path jail, session
-rewinding, argument parsing, command safety). The agent loop is exercised
-against the live API by the one-shot mode.
+rewinding, argument parsing, command safety, compaction planning) and drives a
+real MCP server over stdio. The agent loop itself is exercised against the live
+API by the one-shot mode.
+
+```bash
+npm run demo:mcp              # runs the MCP demo server directly
+npm run bench:compaction      # live check that summarisation keeps key facts
+```
 
 ## Roadmap
 
 - [ ] Web UI on top of `AgentBus`
-- [ ] MCP client for external tools
 - [ ] Subagent dispatch
 - [ ] Real tokenizer-based context compaction
 - [ ] Image/PDF input

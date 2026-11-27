@@ -16,8 +16,13 @@
       ┌─────────▼────────┐   ┌────────▼──────────┐
       │ provider         │   │ tool registry     │
       │ OpenAI-compatible│   │ fs / bash / todo  │
-      │ /chat/completions│   │ + permission gate │
-      └──────────────────┘   └───────────────────┘
+      │ /chat/completions│   │ + mcp bridge      │
+      └──────────────────┘   │ + permission gate │
+                             └─────────┬─────────┘
+                                       │ JSON-RPC (stdio)
+                             ┌─────────▼─────────┐
+                             │ MCP servers       │
+                             └───────────────────┘
 ```
 
 The core never prints. A frontend subscribes to `AgentBus` and renders. That is
@@ -59,6 +64,37 @@ type Message = {
 verbatim and assembled only at the end, so partial JSON never reaches the
 tools.
 
+## Context compaction
+
+`core/compaction.ts` holds the pure logic:
+
+- `estimateTokens()` — chars / 3.2, calibrated for mixed English/CJK traffic.
+- `planCompaction()` — decides the cut point. It walks forward to the next
+  user message so the kept part never starts mid-tool-usage, returns disabled
+  when under budget, and caps one pass at a fraction of the history.
+- `transcriptForSummary()` — flattens the cut part for the summariser, with
+  per-message truncation so one huge tool output cannot dominate.
+- `summaryMessage()` — the synthetic `user` message that replaces it.
+
+`Agent.maybeCompact()` runs before every provider call; `Agent.compact()` (the
+`/compact` command) forces it. The summary call goes through the same
+`Provider`, so it works with any backend.
+
+## MCP integration
+
+```
+core/config.ts     McpServerConfig (map or array form in .s3code.json)
+      │
+mcp/client.ts      McpClient: spawn → initialize → notifications/initialized
+      │            → tools/list / tools/call; JSON-RPC ids, timeouts,
+      │            stderr forwarding, robust exit handling
+mcp/bridge.ts      each MCP tool → Tool named mcp__<server>__<tool>
+```
+
+MCP tools are mutating by default: they always pass through `ctx.can()`. A
+server that fails to start produces one warning line and zero tools; the
+session continues. Child processes are closed on `exit`/`SIGTERM`.
+
 ## Permission model
 
 `ToolContext.can(request)` is the single gate. The agent decides:
@@ -72,11 +108,15 @@ tools.
 forget cannot mutate anything because path resolution is jailed to the
 workspace root by `resolveInside()`.
 
+One-shot sessions apply the same rules minus the prompt: workspace writes and
+MCP tools are allowed (both are explicit and scoped), risky bash is denied.
+
 ## Adding features
 
 | need | change |
 | --- | --- |
 | a new tool | `src/tools/*.ts` + register in `workspace.ts` |
+| an external tool server | `mcpServers` in `.s3code.json` — no code |
 | a new provider dialect | implement `Provider`, register in `provider/index.ts` |
 | a new frontend | subscribe to `AgentBus`, call `Agent.send()` |
 | a new event | extend `AgentEvents` in `core/events.ts` |

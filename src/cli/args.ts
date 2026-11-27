@@ -269,5 +269,6 @@ export const SLASH_HELP = `Slash commands
   /tools              list the available tools
   /verbose            toggle tool output
   /reasoning          toggle reasoning stream
+  /mcp                list configured MCP servers and their tools
   /save               save the session to ~/.s3code/sessions
   /exit               quit (Ctrl+D works too)`;

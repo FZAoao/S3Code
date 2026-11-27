@@ -99,3 +99,24 @@ test("classifyCommand rejects destructive or unknown commands", () => {
   assert.equal(classifyCommand("git push --force"), "risky");
   assert.equal(classifyCommand("custom-binary --flag"), "risky");
 });
+
+test("findProjectConfig walks up to the repo root", async () => {
+  const { findProjectConfig } = await import("../src/core/config.ts");
+  const { mkdtempSync, writeFileSync, mkdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const root = mkdtempSync(join(tmpdir(), "s3code-cfg-"));
+  mkdirSync(join(root, ".git"));
+  writeFileSync(join(root, ".s3code.json"), JSON.stringify({ mcpServers: { x: { command: "node" } } }));
+  mkdirSync(join(root, "a", "b"), { recursive: true });
+
+  const fromNested = findProjectConfig(join(root, "a", "b"));
+  assert.equal(fromNested.dir, root);
+  assert.ok(fromNested.config.mcpServers);
+
+  // A closer config file wins.
+  writeFileSync(join(root, "a", ".s3code.json"), JSON.stringify({ maxTurns: 3 }));
+  const closer = findProjectConfig(join(root, "a", "b"));
+  assert.equal(closer.dir, join(root, "a"));
+  assert.equal(closer.config.maxTurns, 3);
+});

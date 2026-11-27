@@ -7,9 +7,10 @@
  *   interactive + plan   everything that mutates asks (reads still allowed).
  *   interactive + yolo   never asks.
  *
- *   one-shot + auto      reads auto-allow, workspace file writes are allowed
- *                        (that is the point of `-p "fix this"`), risky bash is
- *                        denied — use --yolo for full autonomy.
+ *   one-shot + auto      reads auto-allow, workspace file writes and MCP tools
+ *                        are allowed (both are explicitly configured or scoped
+ *                        to the workspace), risky bash is denied — use --yolo
+ *                        for full autonomy.
  *   one-shot + plan      reads only; every mutation is denied.
  *   one-shot + yolo      never asks.
  */
@@ -67,6 +68,11 @@ export function createNonInteractiveApproval(options: NonInteractiveOptions): Ap
     if (mode === "auto" && WRITE_TOOLS.has(request.tool)) {
       // Writing inside the workspace is exactly what a one-shot prompt asked
       // for; the agent already cannot escape `cwd`.
+      return "allow";
+    }
+    if (mode === "auto" && request.tool.startsWith("mcp__")) {
+      // The user configured this server explicitly, so its tools are trusted
+      // to the same degree as workspace writes. Bash is the only gate left.
       return "allow";
     }
     if (mode === "auto" && request.tool === "bash") {

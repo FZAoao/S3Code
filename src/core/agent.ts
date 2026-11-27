@@ -24,7 +24,8 @@ import type {
 import type { Config } from "./config.js";
 import { AgentBus } from "./events.js";
 import { Session } from "./session.js";
-import { buildSystemPrompt } from "./prompt.js";
+import { buildCompactionPrompt, buildSystemPrompt } from "./prompt.js";
+import { planCompaction, summaryMessage, transcriptForSummary } from "./compaction.js";
 import { sessionsDir } from "./config.js";
 import type { ToolRegistry } from "../tools/index.js";
 import { isSafeCommand } from "../tools/bash.js";
@@ -58,6 +59,8 @@ export class Agent {
   private readonly toolState: Record<string, unknown> = {};
   private readonly alwaysAllow = new Set<string>();
   private readonly compactThreshold: number;
+  /** Set once compaction can no longer shrink the history; avoids retry loops. */
+  private compactionExhausted = false;
   private abortController: AbortController | undefined;
 
   constructor(options: AgentOptions) {
@@ -79,10 +82,13 @@ export class Agent {
     return this.toolState;
   }
 
-  /** Drop old messages to free context; returns the resulting message count. */
-  compact(): number {
-    this.trimHistory();
-    return this.session.messages.length;
+  /**
+   * Summarise the oldest part of the conversation with the model.
+   * Returns the resulting message count, or undefined when nothing to do.
+   */
+  async compact(signal?: AbortSignal): Promise<number | undefined> {
+    const applied = await this.applyCompaction(signal ?? new AbortController().signal);
+    return applied ? this.session.messages.length : undefined;
   }
 
   abort(): void {
@@ -117,7 +123,8 @@ export class Agent {
         turns += 1;
         this.bus.emit("turn:start", { turn: turns });
 
-        const history = this.trimHistory();
+        await this.maybeCompact(signal);
+        const history = this.session.messages;
         const assistant = await this.streamAssistant(history, system, signal);
 
         if (assistant.text) {
@@ -173,7 +180,7 @@ export class Agent {
     this.bus.emit("done", { reason: stopReason });
     if (this.config.saveSessions && !this.session.save()) {
       this.bus.emit("notice", {
-        message: `could not persist the session to ${sessionsDir()} (set S3CODE_SAVE_SESSIONS=0 to silence)`,
+        message: `could not persist the session to ${sessionsDir(this.config.cwd)} (set S3CODE_SAVE_SESSIONS=0 to silence)`,
       });
     }
     return { text: lastText, turns, stopReason };
@@ -329,25 +336,63 @@ export class Agent {
   }
 
   /**
-   * Keep the history under the compaction threshold by summarising the oldest
-   * exchange into a single synthetic message. Cheap and provider-agnostic.
+   * Compact when the estimated context exceeds the budget. Failures are
+   * non-fatal: the turn continues with the history as-is.
    */
-  private trimHistory(): Message[] {
-    if (this.session.estimateTokens() <= this.compactThreshold) return this.session.messages;
-    const messages = this.session.messages;
-    // Keep the first user message plus the most recent exchanges.
-    const keepFrom = Math.max(1, messages.length - 20);
-    const dropped = messages.slice(0, keepFrom);
-    const head = messages[0];
-    const summary: Message = {
-      role: "user",
-      content:
-        `[S3Code auto-compaction] ${dropped.length} earlier messages were dropped to save context. ` +
-        `Continuing from here; re-read files if you need their current contents.` +
-        (head?.content ? `\n\nOriginal request: ${String(head.content).slice(0, 500)}` : ""),
-    };
-    this.session.messages = [summary, ...messages.slice(keepFrom)];
-    return this.session.messages;
+  private async maybeCompact(signal: AbortSignal): Promise<void> {
+    if (this.compactionExhausted) return;
+    if (this.session.estimateTokens() <= this.compactThreshold) return;
+    const before = this.session.messages.length;
+    try {
+      const applied = await this.applyCompaction(signal);
+      if (!applied) {
+        // Nothing more to fold away: stop retrying on every turn.
+        this.compactionExhausted = true;
+        return;
+      }
+      this.bus.emit("notice", {
+        message: `context compacted: ${before} → ${this.session.messages.length} messages`,
+      });
+    } catch (error) {
+      this.bus.emit("notice", {
+        message: `context compaction failed (${(error as Error).message}); continuing without it`,
+      });
+    }
+  }
+
+  /** Ask the model for a summary of the oldest messages and splice it in. */
+  private async applyCompaction(signal: AbortSignal): Promise<boolean> {
+    const plan = planCompaction(this.session.messages, { maxTokens: this.compactThreshold });
+    this.compactionExhausted = false;
+    if (!plan || !plan.toSummarize.length) return false;
+
+    const stream = this.provider.stream({
+      model: this.config.model,
+      messages: [
+        {
+          role: "user",
+          content: `${buildCompactionPrompt()}\n\n--- transcript ---\n${transcriptForSummary(plan.toSummarize)}`,
+        },
+      ],
+      tools: [],
+      temperature: 0.1,
+      maxTokens: 1200,
+      signal,
+    });
+
+    let summary = "";
+    for await (const delta of stream) {
+      if (delta.type === "text") summary += delta.text;
+      if (delta.type === "done") {
+        summary = delta.content || summary;
+        this.session.addUsage(delta.usage);
+      }
+    }
+    if (!summary.trim()) return false;
+
+    this.session.messages = [summaryMessage(summary), ...plan.toKeep];
+    this.session.touch();
+    return true;
   }
 }
 
