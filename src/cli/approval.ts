@@ -7,10 +7,10 @@
  *   interactive + plan   everything that mutates asks (reads still allowed).
  *   interactive + yolo   never asks.
  *
- *   one-shot + auto      reads auto-allow, workspace file writes and MCP tools
- *                        are allowed (both are explicitly configured or scoped
- *                        to the workspace), risky bash is denied — use --yolo
- *                        for full autonomy.
+ *   one-shot + auto      reads auto-allow, workspace file writes, MCP tools and
+ *                        the local headless browser are allowed (all explicit
+ *                        or scoped to this machine), risky bash is denied — use
+ *                        --yolo for full autonomy.
  *   one-shot + plan      reads only; every mutation is denied.
  *   one-shot + yolo      never asks.
  */
@@ -73,6 +73,12 @@ export function createNonInteractiveApproval(options: NonInteractiveOptions): Ap
     if (mode === "auto" && request.tool.startsWith("mcp__")) {
       // The user configured this server explicitly, so its tools are trusted
       // to the same degree as workspace writes. Bash is the only gate left.
+      return "allow";
+    }
+    if (mode === "auto" && request.tool === "browser") {
+      // The headless browser runs locally against URLs the agent chose; it is
+      // reachable only through workspace tooling. Deny stays available via
+      // --plan or --read-only.
       return "allow";
     }
     if (mode === "auto" && request.tool === "bash") {

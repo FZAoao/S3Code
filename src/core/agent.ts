@@ -100,8 +100,11 @@ export class Agent {
     return !!this.abortController;
   }
 
-  /** Run one user turn to completion. */
-  async send(userInput: string): Promise<SendResult> {
+  /**
+   * Run one user turn to completion.
+   * `tools: false` runs a text-only turn (used to force a final report).
+   */
+  async send(userInput: string, options: { tools?: boolean } = {}): Promise<SendResult> {
     if (this.abortController) throw new Error("agent is already running a turn");
     this.abortController = new AbortController();
     const signal = this.abortController.signal;
@@ -125,7 +128,7 @@ export class Agent {
 
         await this.maybeCompact(signal);
         const history = this.session.messages;
-        const assistant = await this.streamAssistant(history, system, signal);
+        const assistant = await this.streamAssistant(history, system, signal, options.tools !== false);
 
         if (assistant.text) {
           lastText = assistant.text;
@@ -190,6 +193,7 @@ export class Agent {
     history: Message[],
     system: string,
     signal: AbortSignal,
+    allowTools = true,
   ): Promise<{
     text: string;
     reasoning?: string;
@@ -200,7 +204,7 @@ export class Agent {
     const stream = this.provider.stream({
       model: this.config.model,
       messages: history,
-      tools: this.registry.specs(),
+      tools: allowTools ? this.registry.specs() : [],
       system,
       temperature: this.config.temperature,
       maxTokens: this.config.maxTokens,
@@ -286,11 +290,21 @@ export class Agent {
 
       try {
         const result: ToolResult = await tool.run(parsed.value, ctx);
+        const images = result.images ?? [];
         this.bus.emit("tool:end", {
           call,
           ok: result.ok,
           ...(result.summary ? { summary: result.summary } : {}),
           output: result.output,
+          ...(images.length
+            ? {
+                images: images.map((image) => ({
+                  mediaType: image.mediaType,
+                  bytes: Math.ceil((image.data.length * 3) / 4),
+                  ...(image.caption ? { caption: image.caption } : {}),
+                })),
+              }
+            : {}),
         });
         messages.push({
           role: "tool",
@@ -298,6 +312,23 @@ export class Agent {
           name: call.name,
           content: result.output,
         });
+        // Images are attached as a follow-up user message: the tool message
+        // itself stays plain text, which every OpenAI-compatible backend
+        // accepts, and the model still sees what the tool "looked at".
+        if (images.length) {
+          messages.push({
+            role: "user",
+            content: `Images returned by the ${call.name} tool:`,
+            parts: [
+              { type: "text", text: `Images returned by the ${call.name} tool${images.length > 1 ? ` (${images.length})` : ""}:` },
+              ...images.map((image) => ({
+                type: "image" as const,
+                mediaType: image.mediaType,
+                data: image.data,
+              })),
+            ],
+          });
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const hint = (error as { hint?: string }).hint;

@@ -5,3 +5,4 @@ dist/
 .home/
 .s3code/
 *.log
+.demo/

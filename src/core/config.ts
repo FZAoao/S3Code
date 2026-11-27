@@ -49,6 +49,18 @@ export interface Config {
   mcpServers: McpServerConfig[];
   /** Disable every MCP server without editing the config file. */
   mcpDisabled: boolean;
+  /** Max subagents running at once. */
+  subagentConcurrency: number;
+  /** Max turns per subagent. */
+  subagentMaxTurns: number;
+  /** Model used by subagents (defaults to the main model). */
+  subagentModel?: string;
+  /** Register the browser (computer-use) tool. */
+  browserEnabled: boolean;
+  /** Chromium/Chrome binary; auto-detected when empty. */
+  browserExecutable?: string;
+  browserWidth: number;
+  browserHeight: number;
 }
 
 export interface McpServerConfig {
@@ -76,6 +88,7 @@ export interface ConfigOverrides {
   temperature?: number;
   mcpServers?: McpServerConfig[];
   mcpDisabled?: boolean;
+  browserEnabled?: boolean;
 }
 
 function readJson(path: string): Record<string, unknown> | undefined {
@@ -266,6 +279,19 @@ export function loadConfig(overrides: ConfigOverrides = {}): Config {
     requestTimeoutMs: num(env.S3CODE_REQUEST_TIMEOUT_MS ?? fileConfig.requestTimeoutMs, 600_000),
     mcpServers: parseMcpServers(fileConfig.mcpServers ?? fileConfig.mcp, project.dir ?? cwd),
     mcpDisabled: overrides.mcpDisabled ?? bool(env.S3CODE_MCP_DISABLED, false),
+    subagentConcurrency: num(env.S3CODE_SUBAGENT_CONCURRENCY ?? fileConfig.subagentConcurrency, 3),
+    subagentMaxTurns: num(env.S3CODE_SUBAGENT_MAX_TURNS ?? fileConfig.subagentMaxTurns, 25),
+    browserEnabled: overrides.browserEnabled ?? bool(env.S3CODE_BROWSER ?? fileConfig.browser, true),
+    browserWidth: num(env.S3CODE_BROWSER_WIDTH ?? fileConfig.browserWidth, 1280),
+    browserHeight: num(env.S3CODE_BROWSER_HEIGHT ?? fileConfig.browserHeight, 800),
+    ...(() => {
+      const exe = str(env.S3CODE_BROWSER_PATH) ?? str(fileConfig.browserExecutable);
+      return exe ? { browserExecutable: exe } : {};
+    })(),
+    ...(() => {
+      const model = str(env.S3CODE_SUBAGENT_MODEL) ?? str(fileConfig.subagentModel);
+      return model ? { subagentModel: model } : {};
+    })(),
   };
 }
 

@@ -35,6 +35,13 @@ export const CHARS_PER_TOKEN = 3.2;
 
 export function estimateMessageTokens(message: Message): number {
   let chars = (message.content ?? "").length;
+  if (message.parts) {
+    for (const part of message.parts) {
+      // An image costs a few hundred tokens in a vision model; use a flat
+      // estimate so screenshots cannot blow the budget silently.
+      chars += part.type === "text" ? part.text.length : 800 * CHARS_PER_TOKEN;
+    }
+  }
   if (message.toolCalls) {
     for (const call of message.toolCalls) {
       chars += call.name.length + call.arguments.length + 8;
@@ -123,7 +130,11 @@ export function transcriptForSummary(messages: Message[], maxChars = 60_000): st
     const full = index < headSize;
     const limit = full ? 8_000 : message.role === "tool" ? 800 : 1_500;
     const content = (message.content ?? "").slice(0, limit);
-    if (message.role === "user") return `## User\n${content}`;
+    if (message.role === "user") {
+      const images = message.parts?.filter((part) => part.type === "image").length ?? 0;
+      const note = images ? `\n[${images} image(s) attached — not reproduced]` : "";
+      return `## User\n${content}${note}`;
+    }
     if (message.role === "assistant") {
       const calls = message.toolCalls
         ?.map((c) => `  → ${c.name}(${truncate(c.arguments, 300)})`)

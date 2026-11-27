@@ -80,6 +80,51 @@ tools.
 `/compact` command) forces it. The summary call goes through the same
 `Provider`, so it works with any backend.
 
+## Subagents
+
+`tools/subagent.ts` exposes one tool, `subagent`, that takes a list of tasks.
+Each task becomes an independent `Agent`:
+
+```
+parent Agent.send()
+   └─ tool `subagent`
+        ├─ acquire()            concurrency semaphore (default 3)
+        ├─ childRegistry(kind)  explore → {read, ls, glob, grep}; never `subagent`
+        ├─ new Session(...)     fresh context, saveSessions = false
+        ├─ child Agent.send()   full loop with its own AgentBus
+        └─ release(), return text  ← only the report crosses the boundary
+```
+
+Design rules that matter:
+
+- **Context isolation is the feature.** The parent's history grows by one
+  report, not by the children's tool traffic.
+- **Budget with a floor.** A child that exhausts its turns without writing
+  anything gets one extra turn with `tools: []`, which forces prose.
+- **No recursion**, so a dispatch can never fan out without bound.
+- **Permission inherits one level up**: the dispatch itself is approved once
+  (as `edit` would be for `general`); children do not prompt.
+
+## Browser computer use
+
+```
+browser tool ──▶ Cdp.attachToPage()     /json/list page socket, or
+                                       Target.attachToTarget(flatten)
+   actions: navigate screenshot elements click click_index type press
+            scroll evaluate text back
+   every acting action ──▶ Page.captureScreenshot ──▶ ToolResult.images
+                                                      │
+Agent: tool message (text) + user message (parts) ────┘──▶ vision model
+```
+
+Images travel as `{type:"image", mediaType, data}` parts and are serialised by
+the provider into OpenAI `image_url` data URLs. Tool messages stay plain text,
+which keeps every OpenAI-compatible backend happy; the image follows as a
+separate user message.
+
+Desktop control is deliberately *not* attempted: it needs an X server and
+input injection at the root level, which many containers cannot provide.
+
 ## MCP integration
 
 ```
@@ -120,5 +165,7 @@ MCP tools are allowed (both are explicit and scoped), risky bash is denied.
 | a new provider dialect | implement `Provider`, register in `provider/index.ts` |
 | a new frontend | subscribe to `AgentBus`, call `Agent.send()` |
 | a new event | extend `AgentEvents` in `core/events.ts` |
+| a parallel worker | `SubagentRunner` in `tools/subagent.ts` |
+| a new browser action | `cdp.ts` method + `tool.ts` case |
 
 No file outside the touched layer needs to know about the change.

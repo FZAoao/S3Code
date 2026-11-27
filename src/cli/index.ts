@@ -17,13 +17,14 @@ import { Theme } from "./theme.js";
 import { Renderer } from "./renderer.js";
 import { createNonInteractiveApproval } from "./approval.js";
 import { Repl } from "./repl.js";
-import { loadConfig, sessionsDir, type Config } from "../core/config.js";
+import { loadConfig, sessionsDir, stateDir, type Config } from "../core/config.js";
 import { Session } from "../core/session.js";
 import { Agent } from "../core/agent.js";
 import { createProvider } from "../core/provider/index.js";
 import { ToolRegistry } from "../tools/index.js";
-import { createWorkspaceTools } from "../tools/workspace.js";
+import { createWorkspaceTools, type SubagentOptions } from "../tools/workspace.js";
 import { bridgeMcpServers } from "../mcp/bridge.js";
+import { shutdownBrowsers, browserChildren } from "../browser/tool.js";
 import type { McpClient } from "../mcp/client.js";
 
 function readVersion(): string {
@@ -58,9 +59,23 @@ async function buildRegistry(
   config: Config,
   theme: Theme,
   wantsMcp: boolean,
+  subagents?: SubagentOptions,
 ): Promise<{ registry: ToolRegistry; clients: McpClient[] }> {
   const registry = new ToolRegistry().registerAll(
-    createWorkspaceTools({ bashTimeoutMs: config.bashTimeoutMs }),
+    createWorkspaceTools({
+      bashTimeoutMs: config.bashTimeoutMs,
+      ...(subagents ? { subagents } : {}),
+      ...(config.browserEnabled
+        ? {
+            browser: {
+              stateDir: stateDir(config.cwd),
+              ...(config.browserExecutable ? { executable: config.browserExecutable } : {}),
+              width: config.browserWidth,
+              height: config.browserHeight,
+            },
+          }
+        : {}),
+    }),
   );
   if (!wantsMcp || config.mcpDisabled || !config.mcpServers.length) {
     return { registry, clients: [] };
@@ -102,6 +117,29 @@ function installMcpCleanup(clients: McpClient[]): void {
   process.once("SIGTERM", () => {
     dispose();
     process.exit(143);
+  });
+}
+
+/** Kill any Chromium this process launched, even if the session crashed. */
+function installBrowserCleanup(enabled: boolean): void {
+  if (!enabled) return;
+  process.once("exit", () => {
+    for (const child of browserChildren) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* already gone */
+      }
+    }
+  });
+  process.once("SIGTERM", () => {
+    for (const child of browserChildren) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* already gone */
+      }
+    }
   });
 }
 
@@ -241,15 +279,35 @@ async function main(argv: string[]): Promise<number> {
     );
   }
 
+  // The subagent tool needs a registry and a provider, so it is wired after
+  // the base registry exists: the runner reads tools from it at call time.
+  const provider = createProvider({ config });
+  const subagents: SubagentOptions = {
+    config,
+    provider,
+    registry: undefined as unknown as ToolRegistry,
+    maxConcurrency: config.subagentConcurrency,
+    maxTurns: config.subagentMaxTurns,
+    ...(config.subagentModel ? { model: config.subagentModel } : {}),
+    onEvent: (kind, event) => {
+      if (event.type === "tool") {
+        process.stderr.write(theme.dim(`  [subagent] ${event.name}: ${event.detail}\n`));
+      }
+    },
+  };
+  installBrowserCleanup(config.browserEnabled);
   const { registry, clients } = await buildRegistry(
     config,
     theme,
     args.command === "run" || args.command === "models",
+    subagents,
   );
+  subagents.registry = registry;
   installMcpCleanup(clients);
   try {
     return await dispatch(args, config, registry, theme, version);
   } finally {
+    await shutdownBrowsers();
     await closeMcp(clients);
   }
 }

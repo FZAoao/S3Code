@@ -77,7 +77,7 @@ src/
 │   ├── agent.ts              the loop: stream → tools → repeat
 │   └── provider/
 │       ├── index.ts          provider factory
-│       └── openai.ts         OpenAI-compatible SSE + tool_calls assembly
+│       └── openai.ts         OpenAI-compatible SSE + tool_calls + image parts
 └── tools/
     ├── index.ts              registry
     ├── workspace.ts          which tools exist (single source of truth)
@@ -149,9 +149,10 @@ export const echoTool: Tool = {
 
 - Interactive sessions prompt in the terminal (`y` / `N` / `a` = always allow
   that tool for the session).
-- One-shot (`-p`) sessions auto-approve workspace file writes in `auto` mode —
-  that is the point of `-p "fix this"` — but deny risky shell commands.
-  Add `--yolo` for full autonomy, or `--read-only` to forbid all mutations.
+- One-shot (`-p`) sessions auto-approve workspace file writes, MCP tools and
+  the local headless browser in `auto` mode — all are explicit or scoped to
+  this machine — but deny risky shell commands. Add `--yolo` for full autonomy,
+  or `--read-only` to forbid all mutations.
 - Paths are jailed to the workspace root (`extraDirs` in `.s3code.json` widens
   the jail if you really need it).
 
@@ -173,6 +174,11 @@ too.
 | `S3CODE_HOME` | `~/.s3code` | config + session directory |
 | `S3CODE_SAVE_SESSIONS` | `true` | persist sessions to disk |
 | `S3CODE_MCP_DISABLED` | `false` | ignore every configured MCP server |
+| `S3CODE_SUBAGENT_CONCURRENCY` | `3` | parallel subagents |
+| `S3CODE_SUBAGENT_MAX_TURNS` | `25` | turn budget per subagent |
+| `S3CODE_SUBAGENT_MODEL` | main model | model used by subagents |
+| `S3CODE_BROWSER` | `true` | register the browser tool |
+| `S3CODE_BROWSER_PATH` | auto | Chromium/Chrome executable |
 
 Inspect what was resolved:
 
@@ -220,6 +226,56 @@ There is a dependency-free demo server in `examples/mcp-demo-server.mjs`:
 ```bash
 node dist/cli/index.js -p "call the demo system_info tool"
 ```
+
+## Subagents
+
+The `subagent` tool lets the model fan work out to child agents that run in
+parallel, each with its own conversation and context window:
+
+```json
+{ "tasks": [
+  { "name": "auth", "prompt": "How does login flow through src/…?", "kind": "explore" },
+  { "name": "db",   "prompt": "Which migrations touch users?",         "kind": "explore" }
+] }
+```
+
+- `explore` children get **read-only** tools only (`read ls glob grep`).
+- `general` children get the full tool set and are gated like an `edit`.
+- At most `subagentConcurrency` run at once (default 3); the rest queue.
+- The parent receives **only the reports**, never the children's transcripts —
+  which is the whole point: three subagents can read fifty files and the main
+  conversation pays for three paragraphs.
+- If a child burns its turn budget without writing a report, it gets one forced
+  text-only turn to summarise what it found.
+- Children cannot spawn children.
+
+Tuning: `S3CODE_SUBAGENT_CONCURRENCY`, `S3CODE_SUBAGENT_MAX_TURNS`,
+`S3CODE_SUBAGENT_MODEL` (e.g. a cheaper model for children).
+
+## Computer use (browser)
+
+When a Chromium binary is present, the `browser` tool is registered and the
+model can drive a real headless page: `navigate`, `screenshot`, `elements`,
+`click`, `click_index`, `type`, `press`, `scroll`, `evaluate`, `text`, `back`.
+
+Every acting action returns a fresh screenshot, so the loop is *see → act →
+see*. Screenshots are also saved under `<stateDir>/screenshots/` for auditing.
+
+This works because s3.ink's OpenAI-compatible endpoint accepts image parts:
+screenshots are sent as `data:image/png;base64,…` in a follow-up user message
+after the tool result, so any vision-capable model can close the loop.
+
+```bash
+npm run bench:computer-use     # drives a page and checks the resulting state
+```
+
+Requirements: Chromium or Chrome on `PATH`, or set `S3CODE_BROWSER`. Disable
+with `S3CODE_BROWSER=0` / `"browser": false` in `.s3code.json`.
+
+**Scope note.** This is *browser* computer use, not desktop control. Driving
+arbitrary desktop apps needs a real X11/display server plus `xdotool`-style
+input injection; the same `screenshot → model → click(type)` loop would apply,
+but headless containers without an X server cannot run it today.
 
 ## Context compaction
 
@@ -274,15 +330,16 @@ API by the one-shot mode.
 ```bash
 npm run demo:mcp              # runs the MCP demo server directly
 npm run bench:compaction      # live check that summarisation keeps key facts
+npm run bench:subagents       # three parallel subagents answer repo questions
+npm run bench:computer-use    # drives a real page and verifies the outcome
 ```
 
 ## Roadmap
 
 - [ ] Web UI on top of `AgentBus`
-- [ ] Subagent dispatch
+- [ ] Desktop computer use (X11 + xdotool) where a display server exists
 - [ ] Real tokenizer-based context compaction
-- [ ] Image/PDF input
-
+- [ ] PDF input
 ## License
 
 MIT

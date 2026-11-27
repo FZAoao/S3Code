@@ -47,12 +47,33 @@ export interface OpenAIClientOptions {
   headers?: Record<string, string>;
 }
 
+/** Encode content parts in the OpenAI `content: string | part[]` dialect. */
+export function toWireContent(
+  message: Message,
+): string | Array<Record<string, unknown>> {
+  if (message.parts?.length) {
+    const parts: Array<Record<string, unknown>> = [];
+    for (const part of message.parts) {
+      if (part.type === "text") {
+        parts.push({ type: "text", text: part.text });
+      } else {
+        parts.push({
+          type: "image_url",
+          image_url: { url: `data:${part.mediaType};base64,${part.data}` },
+        });
+      }
+    }
+    return parts;
+  }
+  return message.content ?? "";
+}
+
 function toWireMessage(message: Message): Record<string, unknown> {
   switch (message.role) {
     case "system":
       return { role: "system", content: message.content ?? "" };
     case "user":
-      return { role: "user", content: message.content ?? "" };
+      return { role: "user", content: toWireContent(message) };
     case "assistant": {
       const wire: Record<string, unknown> = { role: "assistant", content: message.content ?? "" };
       if (message.toolCalls?.length) {

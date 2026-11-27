@@ -15,7 +15,14 @@ export interface AgentEvents {
   "assistant:reasoning": { text: string };
   "assistant:message": { content: string };
   "tool:start": { call: ToolCall; parsed: Record<string, unknown> | undefined };
-  "tool:end": { call: ToolCall; ok: boolean; summary?: string; output: string };
+  "tool:end": {
+    call: ToolCall;
+    ok: boolean;
+    summary?: string;
+    output: string;
+    /** Images returned by the tool (already handed to the model). */
+    images?: Array<{ mediaType: string; bytes: number; caption?: string }>;
+  };
   "tool:denied": { call: ToolCall; reason: string };
   notice: { message: string };
   usage: { usage: Usage; total: Usage };

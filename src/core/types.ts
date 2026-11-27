@@ -15,10 +15,23 @@ export interface ToolCall {
   arguments: string;
 }
 
+/**
+ * A piece of user-visible content. Text is the common case; images let tool
+ * results (screenshots) be fed straight back to a vision-capable model.
+ */
+export type ContentPart =
+  | { type: "text"; text: string }
+  | { type: "image"; mediaType: string; data: string };
+
 /** One entry of the conversation history. */
 export interface Message {
   role: Role;
   content: string | null;
+  /**
+   * Optional structured content. When set, it takes precedence over `content`
+   * for the provider. Only ever attached to `user` messages.
+   */
+  parts?: ContentPart[];
   /** Assistant-only: tool invocations. */
   toolCalls?: ToolCall[];
   /** Tool-only: id of the call this message answers. */
@@ -49,6 +62,16 @@ export interface ToolResult {
   output: string;
   /** Short one-line summary shown to the user in the transcript. */
   summary?: string;
+  /** Optional images handed back alongside the text (screenshots, plots…). */
+  images?: Array<{ mediaType: string; data: string; caption?: string }>;
+}
+
+/** Size and cost accounting attached to a tool result for the frontend. */
+export interface ToolImageEvent {
+  mediaType: string;
+  bytes: number;
+  caption?: string;
+  path?: string;
 }
 
 /** Permission decisions, ordered from most to least permissive. */

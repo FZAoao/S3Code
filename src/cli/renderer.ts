@@ -86,12 +86,19 @@ export class Renderer {
         if (call.name === "bash") this.startSpinner("running");
         else process.stdout.write("\n");
       }),
-      this.bus.on("tool:end", ({ ok, summary, output }) => {
+      this.bus.on("tool:end", ({ ok, summary, output, images }) => {
         this.stopSpinner();
         const elapsed = Date.now() - this.toolStart;
         const mark = ok ? t.green(glyphs.success) : t.red(glyphs.failure);
         const line = summary ? ` ${mark} ${t.gray(summary)} ${t.gray(`(${formatDuration(elapsed)})`)}` : ` ${mark}`;
         process.stdout.write(`\n  ${t.gray(glyphs.corner)}${line}\n`);
+        if (images?.length) {
+          for (const image of images) {
+            process.stdout.write(
+              `     ${t.gray(glyphs.vline)} ${t.cyan(`[image ${image.mediaType}, ${formatBytes(image.bytes)}]`)} ${t.gray(image.caption ?? "")}\n`,
+            );
+          }
+        }
         if (this.verbose && output) {
           const trimmed = output.trim();
           const shown = trimmed.length > 4000 ? trimmed.slice(0, 4000) + "\n… (truncated)" : trimmed;
@@ -226,6 +233,12 @@ export function formatDuration(ms: number): string {
   const minutes = Math.floor(ms / 60_000);
   const seconds = Math.round((ms % 60_000) / 1000);
   return `${minutes}m ${seconds}s`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
 function truncate(text: string, max: number): string {
